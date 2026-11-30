@@ -571,6 +571,34 @@ def check_route_bucket_metadata(metadata, sorted_expert_ids, logger) -> None:
     )
 
 
+class RouteOutputCapture:
+    """When armed, the next MXFP8 route-output Stage2 stores its per-slot rows
+    here and skips the slot reduce, leaving `out` unwritten."""
+
+    __slots__ = ("armed", "route_out", "topk", "token_num")
+
+    def __init__(self):
+        self.armed = False
+        self.route_out = None
+        self.topk = 0
+        self.token_num = 0
+
+    def take(self) -> tuple[Tensor, int, int] | None:
+        """Return (route_out, topk, token_num) or None, and clear it."""
+        r = None
+        if self.route_out is not None:
+            r = (self.route_out, self.topk, self.token_num)
+        self.route_out, self.topk, self.token_num = None, 0, 0
+        return r
+
+
+_ROUTE_CAPTURE = RouteOutputCapture()
+
+
+def route_output_capture() -> RouteOutputCapture:
+    return _ROUTE_CAPTURE
+
+
 # ---- Unified high-level Stage2 execution ----------------------------------
 
 
@@ -639,6 +667,16 @@ def opus_moe_stage2_a8w4_fwd(
         token_num=token_num,
         topk=topk,
     )
+    cap = _ROUTE_CAPTURE
+    if (
+        cap.armed
+        and cap.route_out is None
+        and out is not None
+        and route_output.dtype == torch.uint8
+        and route_output.is_contiguous()
+    ):
+        cap.route_out, cap.topk, cap.token_num = route_output, int(topk), int(token_num)
+        return out
     return opus_moe_stage2_reduce_token_slot_route_output_fwd(
         route_output,
         out=out,
@@ -738,6 +776,8 @@ def opus_a8w4_stage2_wrapper(
 
 __all__ = [
     "OpusA8W4LaunchConfig",
+    "RouteOutputCapture",
+    "route_output_capture",
     "cfg_is_supported",
     "check_route_bucket_metadata",
     "is_opus_a8w4_stage2_kernel",
